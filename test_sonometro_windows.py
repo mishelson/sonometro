@@ -50,6 +50,12 @@ class WindowsTests(unittest.TestCase):
         tray_patch = patch("sonometro.Tray", FakeTray)
         tray_patch.start()
         self.addCleanup(tray_patch.stop)
+        sync_patch = patch("sonometro.sync_autostart", return_value=False)
+        sync_patch.start()
+        self.addCleanup(sync_patch.stop)
+        set_auto_patch = patch("sonometro.set_autostart")
+        self.mock_set_autostart = set_auto_patch.start()
+        self.addCleanup(set_auto_patch.stop)
 
     def tearDown(self) -> None:
         for callback in self.root.tk.call("after", "info"):
@@ -296,6 +302,97 @@ class WindowsTests(unittest.TestCase):
                 app._meter_key = None
                 app._draw_meter(-30.0)
                 self.assertIsNone(app._meter_key)
+                app.overlay.destroy()
+                app.overlay = None
+
+    def test_timed_pause_autostart_and_tray_commands(self) -> None:
+        import sonometro
+        from sonometro_core import save_settings
+
+        device = Device(7, "Prueba", "WASAPI", 1, 48000)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            path = base / "config.json"
+            save_settings(path, Settings(device_key=device.key, noise_dbfs=-70, normal_dbfs=-35))
+            with patch.object(sonometro, "BASE_DIR", base), \
+                    patch.object(sonometro, "CONFIG_PATH", path), \
+                    patch.object(sonometro, "input_devices", return_value=([device], 7)):
+                app = sonometro.App(self.root)
+                errors: list[str] = []
+                app._error = errors.append
+
+                # Timed pause via tray command sets countdown tooltip and state
+                app.tray.commands.append("pause:900")
+                app._tray_tick()
+                self.assertIsNotNone(app.pause_until)
+                self.assertEqual(app.state_text.get(), "En pausa temporal")
+                self.assertIn("en pausa (", app.tray.updates[-1][3])
+                app._buttons()
+                self.assertEqual(str(app.start_button["text"]), "Reanudar")
+
+                # When timed pause expires, monitoring auto-resumes via _toggle
+                app.pause_until = time.monotonic() - 1
+                with patch.object(app, "_toggle") as toggle:
+                    app._tick()
+                    toggle.assert_called_once()
+                self.assertIsNone(app.pause_until)
+
+                # Manual toggle cancels timed pause
+                app._pause_for(1800)
+                self.assertIsNotNone(app.pause_until)
+                with patch.object(app.capture, "start", return_value=True):
+                    app._toggle()
+                self.assertIsNone(app.pause_until)
+
+                # Autostart toggle updates registry and reverts on failure
+                app.autostart_var.set(True)
+                app._autostart_changed()
+                self.mock_set_autostart.assert_called_with(True)
+                self.assertIn("activado", app.status.get())
+
+                self.mock_set_autostart.side_effect = OSError("Registry denied")
+                app.autostart_var.set(False)
+                app._autostart_changed()
+                self.assertTrue(app.autostart_var.get())
+                self.assertEqual(len(errors), 1)
+                app.overlay.destroy()
+                app.overlay = None
+
+    def test_autostart_mode_hides_and_starts_when_calibrated(self) -> None:
+        import sonometro
+        from sonometro_core import save_settings
+
+        device = Device(7, "Prueba", "WASAPI", 1, 48000)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            path = base / "config.json"
+            save_settings(path, Settings(device_key=device.key, noise_dbfs=-70, normal_dbfs=-35))
+            with patch.object(sonometro, "BASE_DIR", base), \
+                    patch.object(sonometro, "CONFIG_PATH", path), \
+                    patch.object(sonometro, "input_devices", return_value=([device], 7)), \
+                    patch.object(sonometro.Capture, "start", return_value=True) as mock_start:
+                app = sonometro.App(self.root, autostart=True)
+                self.root.update()
+                self.assertEqual(self.root.state(), "withdrawn")
+                mock_start.assert_called_once_with(device)
+                app.overlay.destroy()
+                app.overlay = None
+
+    def test_autostart_mode_stays_visible_when_uncalibrated(self) -> None:
+        import sonometro
+
+        device = Device(7, "Prueba", "WASAPI", 1, 48000)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            path = base / "config.json"
+            with patch.object(sonometro, "BASE_DIR", base), \
+                    patch.object(sonometro, "CONFIG_PATH", path), \
+                    patch.object(sonometro, "input_devices", return_value=([device], 7)), \
+                    patch.object(sonometro.Capture, "start", return_value=True) as mock_start:
+                app = sonometro.App(self.root, autostart=True)
+                self.root.update()
+                self.assertNotEqual(self.root.state(), "withdrawn")
+                mock_start.assert_not_called()
                 app.overlay.destroy()
                 app.overlay = None
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 
+VERSION = "1.0.0"
 FLOOR_DBFS = -100.0
 COLORS = ("#22d37a", "#ffd21f", "#ff7a12", "#ff0a0a")
 STATE_NAMES = ("Voz normal", "Elevada", "Alta", "Muy alta")

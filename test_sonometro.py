@@ -1,15 +1,22 @@
 import math
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from queue import Empty
+from unittest.mock import patch
 
 import numpy as np
 
 from sonometro_audio import Capture, Device
+from sonometro_autostart import (
+    RUN_KEY, VALUE_NAME, autostart_command, get_autostart_command,
+    is_autostart_enabled, set_autostart, sync_autostart,
+)
 from sonometro_core import (
-    COLORS, FLOOR_DBFS, LevelTracker, Reading, Settings, alert_limits, calibrate,
+    COLORS, FLOOR_DBFS, VERSION, LevelTracker, Reading, Settings, alert_limits, calibrate,
     fix_mojibake, legacy_device_index, load_settings, measure_pcm, ramp_color, save_settings,
 )
 
@@ -360,6 +367,96 @@ class CaptureTests(unittest.TestCase):
         started = capture.events.get_nowait()
         self.assertEqual(started[0], "started")
         self.assertIn("estereo", started[1])
+
+
+class _FakeRegKey:
+    def __init__(self, store: dict[str, str]) -> None:
+        self.store = store
+
+    def __enter__(self) -> "_FakeRegKey":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def _fake_winreg(store: dict[str, str]) -> types.SimpleNamespace:
+    def open_key(root: object, path: str, reserved: int, access: int) -> _FakeRegKey:
+        if path != RUN_KEY:
+            raise FileNotFoundError(path)
+        return _FakeRegKey(store)
+
+    def query_value(key: _FakeRegKey, name: str) -> tuple[str, int]:
+        if name not in key.store:
+            raise FileNotFoundError(name)
+        return key.store[name], 1
+
+    def set_value(key: _FakeRegKey, name: str, reserved: int, kind: int, value: str) -> None:
+        key.store[name] = value
+
+    def delete_value(key: _FakeRegKey, name: str) -> None:
+        if name not in key.store:
+            raise FileNotFoundError(name)
+        del key.store[name]
+
+    return types.SimpleNamespace(
+        HKEY_CURRENT_USER="HKCU",
+        KEY_READ=1,
+        KEY_SET_VALUE=2,
+        REG_SZ=1,
+        OpenKey=open_key,
+        QueryValueEx=query_value,
+        SetValueEx=set_value,
+        DeleteValue=delete_value,
+    )
+
+
+class AutostartTests(unittest.TestCase):
+    def test_version_is_semver(self) -> None:
+        parts = VERSION.split(".")
+        self.assertEqual(len(parts), 3)
+        self.assertTrue(all(part.isdigit() for part in parts))
+
+    def test_autostart_command_frozen_and_script(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            exe = base / "Sonometro.exe"
+            exe.write_bytes(b"")
+            cmd = autostart_command(frozen=True, executable=str(exe))
+            self.assertEqual(cmd, f'"{exe.resolve()}" --autostart')
+
+            py = base / "python.exe"
+            py.write_bytes(b"")
+            script = base / "sonometro.py"
+            script.write_bytes(b"")
+            cmd_py = autostart_command(frozen=False, executable=str(py), script=script)
+            self.assertEqual(cmd_py, f'"{py.resolve()}" "{script.resolve()}" --autostart')
+
+            pyw = base / "pythonw.exe"
+            pyw.write_bytes(b"")
+            cmd_pyw = autostart_command(frozen=False, executable=str(py), script=script)
+            self.assertEqual(cmd_pyw, f'"{pyw.resolve()}" "{script.resolve()}" --autostart')
+
+    def test_registry_enable_disable_and_sync(self) -> None:
+        store: dict[str, str] = {}
+        fake_winreg = _fake_winreg(store)
+        with patch.object(sys, "platform", "win32"), patch.dict(sys.modules, {"winreg": fake_winreg}):
+            self.assertFalse(is_autostart_enabled())
+            self.assertIsNone(get_autostart_command())
+            self.assertFalse(sync_autostart())
+
+            set_autostart(True, '"C:\\old\\Sonometro.exe" --autostart')
+            self.assertTrue(is_autostart_enabled())
+            self.assertEqual(store[VALUE_NAME], '"C:\\old\\Sonometro.exe" --autostart')
+
+            self.assertTrue(sync_autostart())
+            self.assertEqual(store[VALUE_NAME], autostart_command())
+
+            set_autostart(False)
+            self.assertFalse(is_autostart_enabled())
+            self.assertNotIn(VALUE_NAME, store)
+            # Deleting when already absent must not raise.
+            set_autostart(False)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import argparse
 import ctypes
 import logging
 import math
@@ -13,8 +14,9 @@ from tkinter import messagebox, simpledialog, ttk
 from PIL import ImageTk
 
 from sonometro_audio import Capture, Device, input_devices
+from sonometro_autostart import set_autostart, sync_autostart
 from sonometro_core import (
-    COLORS, FLOOR_DBFS, STATE_NAMES, LevelTracker, Reading, Settings,
+    COLORS, FLOOR_DBFS, STATE_NAMES, VERSION, LevelTracker, Reading, Settings,
     alert_limits, calibrate, fix_mojibake, legacy_device_index, load_settings, ramp_color, save_settings,
 )
 from sonometro_overlay import Overlay, enable_dpi_awareness
@@ -32,8 +34,14 @@ CONFIG_PATH = CONFIG_DIR / "sonometro_config.json"
 LOG = logging.getLogger("sonometro")
 
 
+def _format_remaining(seconds: float) -> str:
+    total = max(0, math.ceil(seconds))
+    minutes, secs = divmod(total, 60)
+    return f"{minutes:02d}:{secs:02d}"
+
+
 class App:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, autostart: bool = False) -> None:
         self.root = root
         self.capture = Capture()
         self.tracker = LevelTracker()
@@ -49,6 +57,9 @@ class App:
         self.state = 0
         self.strength = 0.0
         self.preview_until = 0.0
+        self.pause_until: float | None = None
+        self._last_pause_second: int | None = None
+        self._autostart_enabled = False
         self.calibration_phase: str | None = None
         self.phase_started = 0.0
         self.noise_samples: list[Reading] = []
@@ -63,6 +74,10 @@ class App:
             self.settings = load_settings(CONFIG_PATH)
         except (OSError, ValueError, TypeError) as exc:
             startup_errors.append(f"No se cargo la configuracion: {exc}\nSe usaran ajustes nuevos.")
+        try:
+            self._autostart_enabled = sync_autostart()
+        except (OSError, RuntimeError) as exc:
+            LOG.warning("No se pudo leer el estado de inicio automatico: %s", exc)
         self.overlay: Overlay | None = None
         try:
             self.overlay = Overlay(root)
@@ -76,15 +91,20 @@ class App:
             LOG.warning("Sin icono en la bandeja: %s", exc)
         self._build_ui()
         self._refresh_devices(initial=True)
+        if autostart and self.selected is not None and self.settings.normal_dbfs is not None:
+            if self.tray is not None:
+                self.tray_hint_shown = True
+                self.root.withdraw()
+            self._toggle()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(33, self._tick)
         for error in startup_errors:
             self.root.after_idle(lambda text=error: self._error(text))
 
     def _build_ui(self) -> None:
-        self.root.title("Sonometro | Tu voz, en equilibrio")
-        self.root.geometry("540x790")
-        self.root.minsize(500, 750)
+        self.root.title(f"Sonometro v{VERSION} | Tu voz, en equilibrio")
+        self.root.geometry("560x820")
+        self.root.minsize(520, 780)
         self.root.configure(bg="#131c28")
         try:
             self._window_icon = ImageTk.PhotoImage(icon_image(COLORS[0], False), master=self.root)
@@ -119,6 +139,15 @@ class App:
         controls.pack(fill="x")
         self.start_button = ttk.Button(controls, text="Iniciar", command=self._toggle)
         self.start_button.pack(side="left")
+        self.pause_button = ttk.Menubutton(controls, text="Pausar...", direction="below")
+        pause_menu = tk.Menu(self.pause_button, tearoff=False)
+        pause_menu.add_command(label="Pausar 15 min", command=lambda: self._pause_for(900))
+        pause_menu.add_command(label="Pausar 30 min", command=lambda: self._pause_for(1800))
+        pause_menu.add_command(label="Pausar 1 hora", command=lambda: self._pause_for(3600))
+        pause_menu.add_separator()
+        pause_menu.add_command(label="Reanudar ahora", command=self._resume_now)
+        self.pause_button["menu"] = pause_menu
+        self.pause_button.pack(side="left", padx=(8, 0))
         self.calibrate_button = ttk.Button(controls, text="Calibrar mi voz", command=self._begin_calibration)
         self.calibrate_button.pack(side="left", padx=8)
         self.status = tk.StringVar(value="Listo. Selecciona un microfono e inicia.")
@@ -156,6 +185,14 @@ class App:
         self.enabled = tk.BooleanVar(value=self.settings.overlay_enabled)
         ttk.Checkbutton(body, text="Mostrar alerta en los bordes al elevar mi voz",
                         variable=self.enabled, command=self._enabled_changed).pack(anchor="w")
+        self.autostart_var = tk.BooleanVar(value=self._autostart_enabled)
+        self.autostart_check = ttk.Checkbutton(
+            body,
+            text="Iniciar automaticamente con Windows (en la bandeja)",
+            variable=self.autostart_var,
+            command=self._autostart_changed,
+        )
+        self.autostart_check.pack(anchor="w", pady=(4, 0))
         extras = ttk.Frame(body)
         extras.pack(fill="x", pady=(10, 8))
         ttk.Button(extras, text="Vista previa", command=self._preview).pack(side="left")
@@ -181,6 +218,21 @@ class App:
             save_settings(CONFIG_PATH, self.settings)
         except (OSError, ValueError) as exc:
             self._error(f"No se pudieron guardar los ajustes: {exc}")
+
+    def _autostart_changed(self) -> None:
+        desired = self.autostart_var.get()
+        try:
+            set_autostart(desired)
+        except (OSError, RuntimeError) as exc:
+            self.autostart_var.set(self._autostart_enabled)
+            self._error(f"No se pudo configurar el inicio automatico: {exc}")
+            return
+        self._autostart_enabled = desired
+        self.status.set(
+            "Inicio automatico con Windows activado."
+            if desired
+            else "Inicio automatico con Windows desactivado."
+        )
 
     def _refresh_devices(self, initial: bool = False) -> None:
         if self.capture.alive:
@@ -243,6 +295,8 @@ class App:
         device = self.devices[index]
         if device != self.selected:
             self.settings.clear_calibration()
+            self.pause_until = None
+            self._last_pause_second = None
             self.tracker = LevelTracker()
             self.last_reading = None
             self.level_text.set("-- dBFS")
@@ -256,9 +310,17 @@ class App:
 
     def _buttons(self) -> None:
         busy = self.capture.alive
+        timed_paused = self.pause_until is not None
+        can_pause_timed = (
+            self.selected is not None
+            and self.stop_started is None
+            and not self.calibration_phase
+        )
         state = (
             busy,
+            timed_paused,
             self.selected is not None and self.stop_started is None,
+            can_pause_timed,
             bool(self.calibration_phase),
             self.running,
             self.running and self.settings.normal_dbfs is not None and not self.calibration_phase,
@@ -266,11 +328,12 @@ class App:
         if state == self._buttons_state:
             return
         self._buttons_state = state
-        _, can_start, calibrating, running, can_spl = state
+        _, timed_paused, can_start, can_pause_timed, calibrating, running, can_spl = state
         self.device_combo.configure(state="disabled" if busy else "readonly")
         self.refresh_button.configure(state="disabled" if busy else "normal")
-        self.start_button.configure(text="Detener" if busy else "Iniciar",
-                                    state="normal" if can_start else "disabled")
+        start_text = "Pausar" if busy else ("Reanudar" if timed_paused else "Iniciar")
+        self.start_button.configure(text=start_text, state="normal" if can_start else "disabled")
+        self.pause_button.configure(state="normal" if can_pause_timed else "disabled")
         self.calibrate_button.configure(text="Cancelar calibracion" if calibrating else "Calibrar mi voz",
                                         state="normal" if running else "disabled")
         self.spl_button.configure(state="normal" if can_spl else "disabled")
@@ -279,6 +342,8 @@ class App:
         if self.capture.alive:
             self._stop()
         elif self.selected is not None:
+            self.pause_until = None
+            self._last_pause_second = None
             self._save()
             self.tracker = LevelTracker()
             self.last_reading = None
@@ -288,10 +353,35 @@ class App:
                 self.status.set("Abriendo microfono...")
                 self._buttons()
 
-    def _stop(self) -> None:
+    def _pause_for(self, seconds: float) -> None:
+        if self.selected is None or self.calibration_phase or self.closing:
+            return
+        self.pause_until = time.monotonic() + seconds
+        self._last_pause_second = math.ceil(seconds)
+        if self.capture.alive or self.running:
+            self._stop(keep_pause=True)
+        self.state_text.set("En pausa temporal")
+        self.state_label.configure(foreground="#a7b7ca")
+        self.status.set(
+            f"En pausa temporal: se reanuda en {_format_remaining(seconds)}. Microfono liberado."
+        )
+        self._buttons()
+
+    def _resume_now(self) -> None:
+        self.pause_until = None
+        self._last_pause_second = None
+        if not self.capture.alive and self.selected is not None:
+            self._toggle()
+        else:
+            self._buttons()
+
+    def _stop(self, keep_pause: bool = False) -> None:
         self.running = False
         self.capture_started_at = None
         self.calibration_phase = None
+        if not keep_pause:
+            self.pause_until = None
+            self._last_pause_second = None
         self.noise_samples.clear()
         self.voice_samples.clear()
         self.preview_until = 0
@@ -500,10 +590,13 @@ class App:
                 self.strength = 0
                 if self.overlay:
                     self.overlay.hide()
-                if not failure and not self.closing and self.capture_error is None:
-                    self.status.set("Detenido. El microfono esta liberado.")
+                if self.pause_until is not None:
+                    self.state_text.set("En pausa temporal")
+                else:
+                    if not failure and not self.closing and self.capture_error is None:
+                        self.status.set("Detenido. El microfono esta liberado.")
+                    self.state_text.set("Detenido")
                 self.level_text.set("-- dBFS")
-                self.state_text.set("Detenido")
                 self.state_label.configure(foreground="#a7b7ca")
         if self.stop_started is not None:
             if not self.capture.alive:
@@ -515,6 +608,21 @@ class App:
                 if self.closing:
                     self.closing = False
                     self.status.set("El controlador no responde. La captura sigue bloqueada; revisa el dispositivo.")
+        if self.pause_until is not None and not self.closing:
+            remaining = self.pause_until - now
+            if remaining <= 0:
+                if not self.capture.alive and self.stop_started is None:
+                    self.pause_until = None
+                    self._last_pause_second = None
+                    if self.selected is not None:
+                        self._toggle()
+            else:
+                whole = math.ceil(remaining)
+                if whole != self._last_pause_second:
+                    self._last_pause_second = whole
+                    self.status.set(
+                        f"En pausa temporal: se reanuda en {_format_remaining(remaining)}. Microfono liberado."
+                    )
         reading = self.capture.latest()
         if reading is not None and self.running:
             self.last_reading = reading
@@ -593,19 +701,35 @@ class App:
                 self._show_window()
             elif command == "toggle":
                 self._toggle()
+            elif command.startswith("pause:"):
+                try:
+                    seconds = int(command.split(":", 1)[1])
+                except ValueError:
+                    continue
+                if seconds > 0:
+                    self._pause_for(seconds)
             elif command == "quit":
                 self._quit()
                 return
         busy = self.capture.alive
+        can_pause_timed = (
+            self.selected is not None
+            and self.stop_started is None
+            and not self.calibration_phase
+        )
         if not self.running:
-            color, title = PAUSED_COLOR, "Sonometro: en pausa"
+            color = PAUSED_COLOR
+            if self.pause_until is not None:
+                title = f"Sonometro: en pausa ({_format_remaining(self.pause_until - time.monotonic())})"
+            else:
+                title = "Sonometro: en pausa"
         elif self.settings.normal_dbfs is None:
             color, title = COLORS[0], "Sonometro: escuchando (sin calibrar)"
         else:
             color = COLORS[self.state]
             title = "Sonometro: " + ("grito detectado" if self.tracker.shouting else STATE_NAMES[self.state].lower())
         try:
-            self.tray.update(color, not busy, busy or self.selected is not None, title)
+            self.tray.update(color, not busy, busy or self.selected is not None, title, can_pause_timed)
         except (OSError, ValueError, RuntimeError) as exc:
             LOG.warning("No se pudo actualizar el icono de la bandeja: %s", exc)
 
@@ -657,18 +781,26 @@ def _release_single_instance(handle: int | None) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(prog="Sonometro", add_help=False)
+    parser.add_argument("--autostart", action="store_true")
+    parser.add_argument("--version", action="store_true")
+    args, _ = parser.parse_known_args()
+    if args.version:
+        print(f"Sonometro {VERSION}")
+        return
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     mutex, acquired = _acquire_single_instance()
     if not acquired:
         _release_single_instance(mutex)
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showinfo(
-            "Sonometro",
-            "Sonometro ya esta en ejecucion. Revisa la bandeja del sistema junto al reloj.",
-            parent=root,
-        )
-        root.destroy()
+        if not args.autostart:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo(
+                "Sonometro",
+                "Sonometro ya esta en ejecucion. Revisa la bandeja del sistema junto al reloj.",
+                parent=root,
+            )
+            root.destroy()
         return
     try:
         try:
@@ -681,7 +813,7 @@ def main() -> None:
             root.destroy()
             return
         root = tk.Tk()
-        App(root)
+        App(root, autostart=args.autostart)
         root.mainloop()
     finally:
         _release_single_instance(mutex)

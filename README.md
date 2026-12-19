@@ -26,21 +26,53 @@ No necesitas activar el entorno. Si Windows bloquea el microfono, habilita
 el acceso para aplicaciones de escritorio en Configuracion > Privacidad
 y seguridad > Microfono.
 
-## Crear un ejecutable de Windows
+## Crear un ejecutable o instalador de Windows
 
 Con el entorno virtual instalado, ejecuta desde PowerShell:
 
 ```powershell
+# Solo ejecutable portable (dist\Sonometro.exe)
 .\build.ps1
+
+# Ejecutable portable + instalador (requiere Inno Setup 6)
+.\build.ps1 -Installer
+
+# Artefactos de release versionados (portable + instalador)
+.\build.ps1 -Release
 ```
 
-El ejecutable de un solo archivo (con icono generado en `build\sonometro.ico`)
-se crea en `dist\Sonometro.exe`. Los ajustes y la calibracion se guardan en
-`%APPDATA%\Sonometro\sonometro_config.json`; el ejecutable no necesita permisos
-de administrador y no modifica sus propios archivos. La primera compilacion
-requiere internet para instalar PyInstaller. Distribuye `Sonometro.exe` en
-Windows; no se incluye la configuracion local del equipo donde se compilo.
-La aplicacion evita abrir mas de una instancia simultanea en Windows.
+El instalador se genera con [installer/sonometro.iss](installer/sonometro.iss)
+en `dist\Sonometro-Setup-<version>.exe`, instala por usuario en
+`%LOCALAPPDATA%\Programs\Sonometro` (**sin permisos de administrador**),
+incluye desinstalador, opcion de acceso directo en el escritorio y opcion de
+inicio automatico con Windows. Si no tienes Inno Setup 6:
+
+```powershell
+winget install JRSoftware.InnoSetup
+```
+
+El ejecutable portable (con icono generado en `build\sonometro.ico` y
+metadatos de version) se crea en `dist\Sonometro.exe`. Los ajustes y la
+calibracion se guardan en `%APPDATA%\Sonometro\sonometro_config.json`; la
+aplicacion evita abrir mas de una instancia simultanea en Windows.
+
+## Publicar versiones (GitHub Releases)
+
+La version unica vive en `VERSION` dentro de `sonometro_core.py`. Para
+publicar una nueva version:
+
+1. Actualiza `VERSION` en `sonometro_core.py` y haz commit en `main`.
+2. Crea y sube un tag con el mismo numero:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+El workflow `.github/workflows/release.yml` en GitHub Actions ejecuta las
+pruebas, compila `Sonometro-Setup-<version>.exe` y
+`Sonometro-portable-<version>.exe`, genera `SHA256SUMS.txt` y publica el
+Release automaticamente.
 
 ## Usar
 
@@ -64,13 +96,20 @@ La aplicacion evita abrir mas de una instancia simultanea en Windows.
 6. Ajusta intensidad y profundidad. **Vista previa** muestra el efecto
    durante 5 segundos sin necesitar captura ni calibracion, incluso con
    las alertas desactivadas. No bloquea clics ni toma el foco.
-7. **Detener** libera el microfono.
-8. La **X** de la ventana la oculta en la bandeja del sistema (junto al
+7. **Pausar** libera el microfono. Con **Pausar...** puedes elegir una pausa
+   temporal de **15 min**, **30 min** o **1 hora** con cuenta regresiva y
+   reanudacion automatica; tambien puedes pulsar **Reanudar** en cualquier
+   momento.
+8. Marca **Iniciar automaticamente con Windows (en la bandeja)** para que se
+   registre en `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` con
+   `--autostart` (sin permisos de administrador). Al iniciar sesion con una
+   calibracion guardada, arranca oculto en la bandeja y empieza a monitorear.
+9. La **X** de la ventana la oculta en la bandeja del sistema (junto al
    reloj) y el monitoreo continua. El icono cambia de color segun tu nivel
    y muestra barras de pausa cuando esta detenido. Doble clic lo vuelve a
    mostrar; con clic derecho tienes **Mostrar ventana**, **Pausar** (libera
-   el microfono) / **Reanudar** y **Salir**, que cierra la aplicacion por
-   completo.
+   el microfono) / **Reanudar**, **Pausar temporalmente** y **Salir**, que
+   cierra la aplicacion por completo.
 
 El medidor usa verde para el nivel normal, y texto ademas del color.
 La linea blanca marca la referencia personal, la discontinua verde el inicio

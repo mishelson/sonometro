@@ -7,6 +7,11 @@ from PIL import Image, ImageDraw
 
 
 PAUSED_COLOR = "#7d8794"
+PAUSE_DURATIONS = (
+    ("15 minutos", 900),
+    ("30 minutos", 1800),
+    ("1 hora", 3600),
+)
 
 
 @functools.lru_cache(maxsize=16)
@@ -39,13 +44,27 @@ class Tray:
         self.commands: Queue[str] = Queue()
         self.paused = True
         self.can_toggle = False
+        self.can_pause_timed = False
         self.appearance: tuple[str, bool] | None = None
         self.title = "Sonometro"
+        def make_pause_action(seconds: int):
+            def action(icon, item) -> None:
+                self.commands.put(f"pause:{seconds}")
+            return action
+
+        pause_submenu = pystray.Menu(
+            *(
+                pystray.MenuItem(label, make_pause_action(seconds))
+                for label, seconds in PAUSE_DURATIONS
+            )
+        )
         menu = pystray.Menu(
             pystray.MenuItem("Mostrar ventana", lambda icon, item: self.commands.put("show"), default=True),
             pystray.MenuItem(lambda item: "Reanudar" if self.paused else "Pausar (libera el microfono)",
                              lambda icon, item: self.commands.put("toggle"),
                              enabled=lambda item: self.can_toggle),
+            pystray.MenuItem("Pausar temporalmente", pause_submenu,
+                             enabled=lambda item: self.can_pause_timed),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Salir", lambda icon, item: self.commands.put("quit")),
         )
@@ -76,12 +95,26 @@ class Tray:
         except Empty:
             return None
 
-    def update(self, color: str, paused: bool, can_toggle: bool, title: str) -> None:
+    def update(
+        self,
+        color: str,
+        paused: bool,
+        can_toggle: bool,
+        title: str,
+        can_pause_timed: bool | None = None,
+    ) -> None:
         if self.icon is None:
             return
-        menu_changed = paused != self.paused or can_toggle != self.can_toggle
+        if can_pause_timed is None:
+            can_pause_timed = can_toggle
+        menu_changed = (
+            paused != self.paused
+            or can_toggle != self.can_toggle
+            or can_pause_timed != self.can_pause_timed
+        )
         self.paused = paused
         self.can_toggle = can_toggle
+        self.can_pause_timed = can_pause_timed
         if (color, paused) != self.appearance:
             self.appearance = (color, paused)
             self.icon.icon = icon_image(color, paused)
