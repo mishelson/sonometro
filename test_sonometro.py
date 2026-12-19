@@ -10,7 +10,7 @@ import numpy as np
 from sonometro_audio import Capture, Device
 from sonometro_core import (
     COLORS, FLOOR_DBFS, LevelTracker, Reading, Settings, alert_limits, calibrate,
-    legacy_device_index, load_settings, measure_pcm, ramp_color, save_settings,
+    fix_mojibake, legacy_device_index, load_settings, measure_pcm, ramp_color, save_settings,
 )
 
 
@@ -143,6 +143,13 @@ class TrackerTests(unittest.TestCase):
         self.assertNotEqual(output[1], 3)
         self.assertFalse(tracker.shouting)
 
+    def test_single_loud_frame_after_pause_does_not_trigger_shout(self) -> None:
+        tracker = LevelTracker()
+        tracker.update(Reading(0, -30), self.settings)
+        output = tracker.update(Reading(0.5, -5), self.settings)
+        self.assertNotEqual(output[1], 3)
+        self.assertFalse(tracker.shouting)
+
     def test_shout_below_threshold_uses_gradual_path(self) -> None:
         self.settings.sensitivity = 8
         tracker, output = self.settle(-17)
@@ -215,6 +222,16 @@ class ConfigTests(unittest.TestCase):
         self.assertNotEqual(a.label, b.label)
         self.assertEqual(a.key, b.key)
 
+    def test_label_strips_newlines_and_mojibake_recovers_utf8(self) -> None:
+        device = Device(24, "Input (BT\r\n;Audio)", "Windows WDM-KS", 1, 8000)
+        self.assertNotIn("\r", device.label)
+        self.assertNotIn("\n", device.label)
+        self.assertEqual(device.label, "Input (BT ;Audio) [Windows WDM-KS, #24]")
+        corrupted = "Micr\u00c3\u00b3fono (TONOR)"
+        self.assertEqual(fix_mojibake(corrupted), "Micrófono (TONOR)")
+        self.assertEqual(fix_mojibake("Micrófono (TONOR)"), "Micrófono (TONOR)")
+        self.assertEqual(fix_mojibake("Plain ASCII"), "Plain ASCII")
+
     def test_invalid_profile_and_clear(self) -> None:
         with self.assertRaises(ValueError):
             Settings(device_key="mic", noise_dbfs=-32, normal_dbfs=-30).validate()
@@ -230,10 +247,12 @@ class FakeStream:
         self.broken = broken
         self.closed = False
         self.stopped = False
+        self.overflow_flags: list[bool] = []
         self.read_once = threading.Event()
         self.release = threading.Event()
 
-    def read(self, chunk: int) -> bytes:
+    def read(self, chunk: int, exception_on_overflow: bool = True) -> bytes:
+        self.overflow_flags.append(exception_on_overflow)
         self.read_once.set()
         if not self.release.wait(2):
             raise OSError("Fake stream timed out")
@@ -249,17 +268,23 @@ class FakeStream:
 
 
 class FakeAudio:
-    def __init__(self, stream: FakeStream, fail_open: bool = False) -> None:
+    def __init__(self, stream: FakeStream, fail_open: bool = False,
+                 stereo_only: bool = False) -> None:
         self.stream = stream
         self.fail_open = fail_open
+        self.stereo_only = stereo_only
+        self.opened_channels: int | None = None
         self.terminated = False
 
     def is_format_supported(self, rate: int, **kwargs: object) -> bool:
+        if self.stereo_only:
+            return kwargs.get("input_channels") == 2
         return True
 
     def open(self, **kwargs: object) -> FakeStream:
         if self.fail_open:
             raise OSError("Permission denied")
+        self.opened_channels = int(kwargs["channels"])
         return self.stream
 
     def terminate(self) -> None:
@@ -282,6 +307,7 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(stream.stopped)
         self.assertTrue(stream.closed)
         self.assertTrue(audio.terminated)
+        self.assertEqual(stream.overflow_flags, [False])
         self.assertLessEqual(capture.readings.qsize(), 1)
         capture.stop()
         stream.read_once.clear()
@@ -319,6 +345,21 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(capture.events.get_nowait()[0], "error")
         self.assertTrue(audio.terminated)
         self.assertFalse(capture.alive)
+
+    def test_stereo_fallback(self) -> None:
+        stream = FakeStream()
+        audio = FakeAudio(stream, stereo_only=True)
+        capture = Capture(lambda: audio)
+        capture.start(Device(7, "Stereo", "WASAPI", 2, 48000))
+        self.assertTrue(stream.read_once.wait(2))
+        capture.stop()
+        stream.release.set()
+        capture.thread.join(2)
+        self.assertEqual(audio.opened_channels, 2)
+        self.assertEqual(stream.overflow_flags, [False])
+        started = capture.events.get_nowait()
+        self.assertEqual(started[0], "started")
+        self.assertIn("estereo", started[1])
 
 
 if __name__ == "__main__":

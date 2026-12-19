@@ -1,3 +1,4 @@
+import functools
 import threading
 from queue import Empty, Queue
 
@@ -8,16 +9,26 @@ from PIL import Image, ImageDraw
 PAUSED_COLOR = "#7d8794"
 
 
-def icon_image(color: str, paused: bool) -> Image.Image:
-    size = 64
+@functools.lru_cache(maxsize=16)
+def icon_image(color: str, paused: bool, size: int = 64) -> Image.Image:
+    s = size / 64.0
+    def px(value: float) -> int:
+        return round(value * s)
     image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((2, 2, size - 3, size - 3), radius=14, fill="#131c28", outline=color, width=8)
+    pad = max(1, px(2))
+    draw.rounded_rectangle(
+        (pad, pad, size - 1 - pad, size - 1 - pad),
+        radius=max(1, px(14)),
+        fill="#131c28",
+        outline=color,
+        width=max(1, px(8)),
+    )
     if paused:
-        draw.rectangle((22, 20, 28, 44), fill=color)
-        draw.rectangle((36, 20, 42, 44), fill=color)
+        draw.rectangle((px(22), px(20), px(28), px(44)), fill=color)
+        draw.rectangle((px(36), px(20), px(42), px(44)), fill=color)
     else:
-        draw.ellipse((24, 24, 40, 40), fill=color)
+        draw.ellipse((px(24), px(24), px(40), px(40)), fill=color)
     return image
 
 
@@ -46,11 +57,11 @@ class Tray:
         def run() -> None:
             try:
                 self.icon = pystray.Icon("sonometro", icon_image(PAUSED_COLOR, True), self.title, menu)
+                self.icon.run(setup=lambda icon: (setattr(icon, "visible", True), ready.set()))
             except BaseException as exc:
                 failure.append(exc)
+            finally:
                 ready.set()
-                return
-            self.icon.run(setup=lambda icon: (setattr(icon, "visible", True), ready.set()))
 
         self.thread = threading.Thread(target=run, name="sonometro-tray", daemon=True)
         self.thread.start()
@@ -66,6 +77,8 @@ class Tray:
             return None
 
     def update(self, color: str, paused: bool, can_toggle: bool, title: str) -> None:
+        if self.icon is None:
+            return
         menu_changed = paused != self.paused or can_toggle != self.can_toggle
         self.paused = paused
         self.can_toggle = can_toggle
@@ -79,11 +92,15 @@ class Tray:
             self.icon.update_menu()
 
     def notify(self, message: str) -> None:
+        if self.icon is None:
+            return
         try:
             self.icon.notify(message, "Sonometro")
         except (NotImplementedError, OSError):
             pass
 
     def stop(self) -> None:
+        if self.icon is None:
+            return
         self.icon.stop()
         self.thread.join(2)

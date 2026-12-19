@@ -34,17 +34,19 @@ Con el entorno virtual instalado, ejecuta desde PowerShell:
 .\build.ps1
 ```
 
-El ejecutable de un solo archivo se crea en `dist\Sonometro.exe`. Los ajustes
-y la calibracion se guardan en `%APPDATA%\Sonometro\sonometro_config.json`;
-el ejecutable no necesita permisos de administrador y no modifica sus propios
-archivos. La primera compilacion requiere internet para instalar PyInstaller.
-Distribuye `Sonometro.exe` en Windows; no se incluye la configuracion local
-del equipo donde se compilo.
+El ejecutable de un solo archivo (con icono generado en `build\sonometro.ico`)
+se crea en `dist\Sonometro.exe`. Los ajustes y la calibracion se guardan en
+`%APPDATA%\Sonometro\sonometro_config.json`; el ejecutable no necesita permisos
+de administrador y no modifica sus propios archivos. La primera compilacion
+requiere internet para instalar PyInstaller. Distribuye `Sonometro.exe` en
+Windows; no se incluye la configuracion local del equipo donde se compilo.
+La aplicacion evita abrir mas de una instancia simultanea en Windows.
 
 ## Usar
 
 1. Selecciona el microfono. El nombre incluye su API e indice para distinguir
-   entradas repetidas. Preferimos la entrada de WASAPI si esta disponible.
+   entradas repetidas. Preferimos la entrada de WASAPI si esta disponible y
+   admitimos captura estereo si el dispositivo no ofrece mono.
 2. Pulsa **Iniciar**. Sin calibracion veras dBFS, pero no se activaran alertas.
 3. Pulsa **Calibrar mi voz**: silencio durante 3 segundos, preparacion de
    2 segundos y habla normal durante 6 segundos. Mantente a tu distancia
@@ -71,9 +73,9 @@ del equipo donde se compilo.
    completo.
 
 El medidor usa verde para el nivel normal, y texto ademas del color.
-La linea blanca marca la referencia personal y la discontinua roja el
-umbral de grito. La escala del medidor es
-de -80 a 0 dBFS; las lecturas mas bajas siguen apareciendo en el texto.
+La linea blanca marca la referencia personal, la discontinua verde el inicio
+de la alerta gradual y la discontinua roja el umbral de grito. La escala del
+medidor es de -80 a 0 dBFS; las lecturas mas bajas siguen apareciendo en el texto.
 
 Los ajustes se guardan en `sonometro_config.json` junto al programa.
 La seleccion anterior de `microphone_config.txt` se interpreta como

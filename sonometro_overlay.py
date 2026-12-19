@@ -55,9 +55,9 @@ def edge_distance(ys: np.ndarray, xs: np.ndarray, width: int, height: int, sharp
     A soft minimum (p-norm) blends the two edges at the corners: no diagonal crease, and the
     corner only reaches about 12% further than the straight edges.
     """
-    dx = np.minimum(xs, width - 1 - xs).astype(np.float64) + 1
-    dy = np.minimum(ys, height - 1 - ys).astype(np.float64) + 1
-    return np.maximum(0, (dx ** -sharpness + dy ** -sharpness) ** (-1 / sharpness) - 1)
+    dx = np.minimum(xs, width - 1 - xs).astype(np.float32) + np.float32(1.0)
+    dy = np.minimum(ys, height - 1 - ys).astype(np.float32) + np.float32(1.0)
+    return np.maximum(np.float32(0.0), (dx ** -sharpness + dy ** -sharpness) ** (-1 / sharpness) - np.float32(1.0))
 
 
 class Overlay:
@@ -75,7 +75,8 @@ class Overlay:
         self.strips: list[tuple[tuple[slice, slice], np.ndarray]] = []
         self.margin = 0
         self.last_key: tuple | None = None
-        self.started = time.monotonic()
+        self.pulse_phase = 0.0
+        self.last_topmost = 0.0
         self.window = tk.Toplevel(root)
         try:
             self.window.withdraw()
@@ -155,16 +156,22 @@ class Overlay:
         width, height = size
         if width < 16 or height < 16:
             raise OSError("Resolucion de pantalla no valida.")
-        self.memory_dc = self.gdi32.CreateCompatibleDC(None)
-        if not self.memory_dc:
-            raise ctypes.WinError(ctypes.get_last_error())
-        header = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
-        bits = ctypes.c_void_p()
-        self.bitmap = self.gdi32.CreateDIBSection(self.memory_dc, ctypes.byref(header), 0,
-                                                  ctypes.byref(bits), None, 0)
-        if not self.bitmap or not bits.value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        self.old_bitmap = self.gdi32.SelectObject(self.memory_dc, self.bitmap)
+        try:
+            self.memory_dc = self.gdi32.CreateCompatibleDC(None)
+            if not self.memory_dc:
+                raise ctypes.WinError(ctypes.get_last_error())
+            header = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
+            bits = ctypes.c_void_p()
+            self.bitmap = self.gdi32.CreateDIBSection(self.memory_dc, ctypes.byref(header), 0,
+                                                      ctypes.byref(bits), None, 0)
+            if not self.bitmap or not bits.value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.old_bitmap = self.gdi32.SelectObject(self.memory_dc, self.bitmap)
+            if not self.old_bitmap:
+                raise ctypes.WinError(ctypes.get_last_error())
+        except OSError:
+            self._release_surface()
+            raise
         buffer = (ctypes.c_uint32 * (width * height)).from_address(bits.value)
         self.pixels = np.ctypeslib.as_array(buffer).reshape(height, width)
         self.pixels[:] = 0
@@ -181,6 +188,7 @@ class Overlay:
             distance = edge_distance(ys, xs, width, height, CORNER_SHARPNESS)
             self.strips.append(((rows, cols), np.minimum(np.rint(distance), m).astype(np.uint16)))
         self.last_key = None
+        self.last_topmost = 0.0
         self.window.geometry(f"{width}x{height}+0+0")
 
     def _reach(self, depth: float) -> float:
@@ -223,8 +231,10 @@ class Overlay:
         self._ensure_surface()
         pulse = 1.0
         if self.strength > 0.85:
-            phase = (time.monotonic() - self.started) * (2.4 if urgent else 1.3)
-            pulse = 0.86 + 0.14 * (0.5 + 0.5 * math.sin(2 * math.pi * phase))
+            self.pulse_phase = (self.pulse_phase + dt * (2.4 if urgent else 1.3)) % 1.0
+            pulse = 0.86 + 0.14 * (0.5 + 0.5 * math.sin(2 * math.pi * self.pulse_phase))
+        else:
+            self.pulse_phase = 0.0
         key = (round(self.strength, 3), round(opacity, 3), round(depth, 4), round(pulse, 2))
         if key != self.last_key or not self.visible:
             lut = self._palette(opacity, depth, pulse)
@@ -237,9 +247,12 @@ class Overlay:
                                        ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(blend), 2):
                 raise ctypes.WinError(ctypes.get_last_error())
             self.last_key = key
-        width, height = self.size
-        if not self.position(self.handle, wintypes.HWND(-1), 0, 0, width, height, 0x10 | 0x40):
-            raise ctypes.WinError(ctypes.get_last_error())
+        now = time.monotonic()
+        if not self.visible or now - self.last_topmost >= 1.0:
+            width, height = self.size
+            if not self.position(self.handle, wintypes.HWND(-1), 0, 0, width, height, 0x10 | 0x40):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.last_topmost = now
         self.visible = True
 
     def hide(self) -> None:
@@ -248,6 +261,8 @@ class Overlay:
         self.strength = 0.0
         self.visible = False
         self.last_key = None
+        self.pulse_phase = 0.0
+        self.last_topmost = 0.0
 
     def destroy(self) -> None:
         self._release_surface()

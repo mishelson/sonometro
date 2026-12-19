@@ -244,6 +244,61 @@ class WindowsTests(unittest.TestCase):
                 app.overlay.destroy()
                 app.overlay = None
 
+    def test_overlay_pulse_phase_is_continuous(self) -> None:
+        overlay = Overlay(self.root)
+        try:
+            overlay.strength = 1.0
+            overlay.render(1.0, 0.45, 0.10, 0.033, urgent=True)
+            before = overlay.pulse_phase
+            overlay.render(1.0, 0.45, 0.10, 0.033, urgent=False)
+            after = overlay.pulse_phase
+            expected = (before + 0.033 * 1.3) % 1.0
+            self.assertAlmostEqual(after, expected, places=6)
+        finally:
+            overlay.destroy()
+
+    def test_mojibake_key_recovery_and_ui_states(self) -> None:
+        import sonometro
+        from sonometro_core import COLORS, save_settings
+
+        device = Device(15, "Micrófono (TONOR)", "Windows WASAPI", 2, 48000)
+        mojibake_key = "Windows WASAPI|Micr\u00c3\u00b3fono (TONOR)|2|48000"
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            path = base / "config.json"
+            save_settings(path, Settings(device_key=mojibake_key, noise_dbfs=-70, normal_dbfs=-35))
+            with patch.object(sonometro, "BASE_DIR", base), \
+                    patch.object(sonometro, "CONFIG_PATH", path), \
+                    patch.object(sonometro, "input_devices", return_value=([device], 15)):
+                app = sonometro.App(self.root)
+                self.assertEqual(app.selected, device)
+                self.assertEqual(app.settings.device_key, device.key)
+                self.assertEqual(app.settings.normal_dbfs, -35)
+
+                # SPL "borrar" reports status clearly
+                app.settings.spl_offset = 90
+                with patch.object(sonometro.simpledialog, "askstring", return_value="borrar"):
+                    app._set_spl()
+                self.assertIsNone(app.settings.spl_offset)
+                self.assertIn("eliminada", app.status.get())
+
+                # Clipping uses red foreground; stop resets to muted color
+                app.running = True
+                app.capture.readings.put_nowait(Reading(time.monotonic(), -5.0, clipped_fraction=0.05))
+                app._tick()
+                self.assertEqual(str(app.state_label.cget("foreground")), COLORS[3])
+                app.capture.events.put(("stopped", ""))
+                app._tick()
+                self.assertEqual(str(app.state_label.cget("foreground")), "#a7b7ca")
+
+                # _draw_meter skips redraw when window is withdrawn
+                app.root.withdraw()
+                app._meter_key = None
+                app._draw_meter(-30.0)
+                self.assertIsNone(app._meter_key)
+                app.overlay.destroy()
+                app.overlay = None
+
 
 if __name__ == "__main__":
     unittest.main()

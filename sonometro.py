@@ -1,25 +1,33 @@
+import ctypes
 import logging
 import math
 import os
 import sys
 import time
 import tkinter as tk
+from ctypes import wintypes
 from pathlib import Path
 from queue import Empty
 from tkinter import messagebox, simpledialog, ttk
 
+from PIL import ImageTk
+
 from sonometro_audio import Capture, Device, input_devices
 from sonometro_core import (
     COLORS, FLOOR_DBFS, STATE_NAMES, LevelTracker, Reading, Settings,
-    alert_limits, calibrate, legacy_device_index, load_settings, ramp_color, save_settings,
+    alert_limits, calibrate, fix_mojibake, legacy_device_index, load_settings, ramp_color, save_settings,
 )
 from sonometro_overlay import Overlay, enable_dpi_awareness
-from sonometro_tray import PAUSED_COLOR, Tray
+from sonometro_tray import PAUSED_COLOR, Tray, icon_image
 
 
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = Path(sys.executable if FROZEN else __file__).resolve().parent
-CONFIG_DIR = Path(os.environ["APPDATA"]) / "Sonometro" if FROZEN else BASE_DIR
+CONFIG_DIR = (
+    Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "Sonometro"
+    if FROZEN
+    else BASE_DIR
+)
 CONFIG_PATH = CONFIG_DIR / "sonometro_config.json"
 LOG = logging.getLogger("sonometro")
 
@@ -36,6 +44,7 @@ class App:
         self.stop_started: float | None = None
         self.stop_warned = False
         self.capture_error: str | None = None
+        self.capture_started_at: float | None = None
         self.last_reading: Reading | None = None
         self.state = 0
         self.strength = 0.0
@@ -45,6 +54,9 @@ class App:
         self.noise_samples: list[Reading] = []
         self.voice_samples: list[Reading] = []
         self.last_tick = time.monotonic()
+        self._buttons_state: tuple | None = None
+        self._meter_key: tuple | None = None
+        self._window_icon: ImageTk.PhotoImage | None = None
         self.settings = Settings()
         startup_errors = []
         try:
@@ -74,6 +86,11 @@ class App:
         self.root.geometry("540x790")
         self.root.minsize(500, 750)
         self.root.configure(bg="#131c28")
+        try:
+            self._window_icon = ImageTk.PhotoImage(icon_image(COLORS[0], False), master=self.root)
+            self.root.iconphoto(True, self._window_icon)
+        except (tk.TclError, OSError) as exc:
+            LOG.warning("No se pudo aplicar el icono de ventana: %s", exc)
         style = ttk.Style()
         style.theme_use("clam")
         style.configure(".", background="#131c28", foreground="#e8eef7", font=("Segoe UI", 10))
@@ -181,6 +198,9 @@ class App:
             return
         self.device_combo.configure(values=[d.label for d in self.devices])
         matches = [d for d in self.devices if d.key == self.settings.device_key]
+        repaired_key = fix_mojibake(self.settings.device_key)
+        if not matches and repaired_key != self.settings.device_key:
+            matches = [d for d in self.devices if d.key == repaired_key]
         choice = matches[0] if len(matches) == 1 else None
         notice = ""
         if previous is not None:
@@ -207,7 +227,7 @@ class App:
             self.status.set("No hay microfonos. Conecta uno y pulsa Actualizar.")
         else:
             self.device_combo.current(self.devices.index(choice))
-            if choice.key != self.settings.device_key:
+            if choice.key not in (self.settings.device_key, repaired_key):
                 self.settings.clear_calibration()
             self.settings.device_key = choice.key
             if notice:
@@ -227,6 +247,7 @@ class App:
             self.last_reading = None
             self.level_text.set("-- dBFS")
             self.state_text.set("Sin calibrar")
+            self.state_label.configure(foreground="#a7b7ca")
             self.status.set("Microfono cambiado. Inicia y calibra tu voz.")
         self.selected = device
         self.settings.device_key = device.key
@@ -235,15 +256,24 @@ class App:
 
     def _buttons(self) -> None:
         busy = self.capture.alive
+        state = (
+            busy,
+            self.selected is not None and self.stop_started is None,
+            bool(self.calibration_phase),
+            self.running,
+            self.running and self.settings.normal_dbfs is not None and not self.calibration_phase,
+        )
+        if state == self._buttons_state:
+            return
+        self._buttons_state = state
+        _, can_start, calibrating, running, can_spl = state
         self.device_combo.configure(state="disabled" if busy else "readonly")
         self.refresh_button.configure(state="disabled" if busy else "normal")
         self.start_button.configure(text="Detener" if busy else "Iniciar",
-                                    state="normal" if self.selected and self.stop_started is None else "disabled")
-        self.calibrate_button.configure(text="Cancelar calibracion" if self.calibration_phase else "Calibrar mi voz",
-                                        state="normal" if self.running else "disabled")
-        self.spl_button.configure(state="normal" if self.running and
-                                  self.settings.normal_dbfs is not None and
-                                  not self.calibration_phase else "disabled")
+                                    state="normal" if can_start else "disabled")
+        self.calibrate_button.configure(text="Cancelar calibracion" if calibrating else "Calibrar mi voz",
+                                        state="normal" if running else "disabled")
+        self.spl_button.configure(state="normal" if can_spl else "disabled")
 
     def _toggle(self) -> None:
         if self.capture.alive:
@@ -260,6 +290,7 @@ class App:
 
     def _stop(self) -> None:
         self.running = False
+        self.capture_started_at = None
         self.calibration_phase = None
         self.noise_samples.clear()
         self.voice_samples.clear()
@@ -381,7 +412,9 @@ class App:
         if value.strip().lower() == "borrar":
             self.settings.spl_offset = None
             self._save()
+            self.status.set("Referencia SPL eliminada.")
             return
+        previous_offset = self.settings.spl_offset
         try:
             reference = float(value.replace(",", "."))
             reading = self.capture.latest() or self.last_reading
@@ -400,10 +433,25 @@ class App:
             self._save()
             self.status.set("Referencia guardada. dB SPL es una estimacion, no una medicion certificada.")
         except ValueError as exc:
+            self.settings.spl_offset = previous_offset
             self._error(f"No se establecio la referencia SPL: {exc}")
 
     def _draw_meter(self, level: float) -> None:
+        if self.root.state() == "withdrawn":
+            return
         width = max(100, self.meter.winfo_width())
+        key = (
+            width,
+            round(level, 1),
+            self.state,
+            round(self.strength, 2),
+            self.settings.normal_dbfs,
+            self.settings.sensitivity,
+            self.settings.shout_db,
+        )
+        if key == self._meter_key:
+            return
+        self._meter_key = key
         self.meter.delete("all")
         self.meter.create_rectangle(0, 4, width, 19, fill="#283b50", outline="")
         fraction = min(1, max(0, (level + 80) / 80))
@@ -413,6 +461,9 @@ class App:
             x = min(width - 12, max(12, width * (value + 80) / 80))
             self.meter.create_text(x, 34, text=str(value), fill="#a7b7ca", font=("Segoe UI", 8))
         if self.settings.normal_dbfs is not None:
+            start, _, _ = alert_limits(self.settings)
+            x = width * min(1, max(0, (self.settings.normal_dbfs + start + 80) / 80))
+            self.meter.create_line(x, 2, x, 21, fill=COLORS[0], width=1, dash=(2, 2))
             x = width * min(1, max(0, (self.settings.normal_dbfs + 80) / 80))
             self.meter.create_line(x, 0, x, 23, fill="#e8eef7", width=2)
             shout = self.settings.normal_dbfs + self.settings.shout_db
@@ -432,6 +483,7 @@ class App:
             if event == "started":
                 self.running = self.stop_started is None and not self.closing
                 if self.running:
+                    self.capture_started_at = now
                     self.status.set(f"Escuchando ({detail}). " +
                                     ("Calibra tu voz para activar las alertas."
                                      if self.settings.normal_dbfs is None else "Referencia personal activa."))
@@ -442,6 +494,7 @@ class App:
                 self._error(detail)
             elif event == "stopped":
                 self.running = False
+                self.capture_started_at = None
                 self.calibration_phase = None
                 self.state = 0
                 self.strength = 0
@@ -451,6 +504,7 @@ class App:
                     self.status.set("Detenido. El microfono esta liberado.")
                 self.level_text.set("-- dBFS")
                 self.state_text.set("Detenido")
+                self.state_label.configure(foreground="#a7b7ca")
         if self.stop_started is not None:
             if not self.capture.alive:
                 self.stop_started = None
@@ -474,19 +528,31 @@ class App:
             self.level_text.set(f"{level:.1f} dBFS{spl}")
             if reading.clipped_fraction > 0.01:
                 self.state_text.set("Saturacion: baja la ganancia y recalibra")
+                label_color = COLORS[3]
             elif self.calibration_phase:
                 self.state_text.set("Calibrando")
+                label_color = "#a7b7ca"
             elif self.settings.normal_dbfs is None:
                 self.state_text.set("Sin calibrar")
+                label_color = "#a7b7ca"
             elif level < self.settings.noise_dbfs + 6:
                 self.state_text.set("Silencio / ruido de fondo")
+                label_color = COLORS[0]
             else:
                 self.state_text.set("Grito detectado" if self.tracker.shouting else STATE_NAMES[self.state])
-            self.state_label.configure(foreground=ramp_color(self.strength) if self.state else COLORS[0])
-        if self.running and self.last_reading and now - self.last_reading.timestamp > 1.5:
+                label_color = ramp_color(self.strength) if self.state else COLORS[0]
+            self.state_label.configure(foreground=label_color)
+        if self.running and (
+            (self.last_reading is not None and now - self.last_reading.timestamp > 1.5)
+            or (
+                self.last_reading is None
+                and self.capture_started_at is not None
+                and now - self.capture_started_at > 3.0
+            )
+        ):
             self._stop()
             self.capture_error = "El microfono dejo de entregar audio."
-            self._error("El microfono dejo de entregar audio. Detenlo y revisa su conexion.")
+            self._error("El microfono dejo de entregar audio. Se detuvo la captura; revisa su conexion.")
         target = self.strength if self.running and self.settings.overlay_enabled else 0.0
         urgent = self.running and self.tracker.shouting
         if self.calibration_phase or self.closing:
@@ -544,6 +610,7 @@ class App:
             LOG.warning("No se pudo actualizar el icono de la bandeja: %s", exc)
 
     def _show_window(self) -> None:
+        self._meter_key = None
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
@@ -568,20 +635,56 @@ class App:
         self.root.withdraw()
 
 
+def _acquire_single_instance() -> tuple[int | None, bool]:
+    if sys.platform != "win32":
+        return None, True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, "Local\\SonometroSingleInstance")
+    if not handle:
+        return None, True
+    already_exists = ctypes.get_last_error() == 183
+    return handle, not already_exists
+
+
+def _release_single_instance(handle: int | None) -> None:
+    if handle and sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    try:
-        enable_dpi_awareness()
-    except (OSError, RuntimeError) as exc:
-        LOG.error("No se pudo iniciar: %s", exc)
+    mutex, acquired = _acquire_single_instance()
+    if not acquired:
+        _release_single_instance(mutex)
         root = tk.Tk()
         root.withdraw()
-        messagebox.showerror("Sonometro", str(exc), parent=root)
+        messagebox.showinfo(
+            "Sonometro",
+            "Sonometro ya esta en ejecucion. Revisa la bandeja del sistema junto al reloj.",
+            parent=root,
+        )
         root.destroy()
         return
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    try:
+        try:
+            enable_dpi_awareness()
+        except (OSError, RuntimeError) as exc:
+            LOG.error("No se pudo iniciar: %s", exc)
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Sonometro", str(exc), parent=root)
+            root.destroy()
+            return
+        root = tk.Tk()
+        App(root)
+        root.mainloop()
+    finally:
+        _release_single_instance(mutex)
 
 
 if __name__ == "__main__":

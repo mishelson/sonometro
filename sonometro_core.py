@@ -106,10 +106,21 @@ def save_settings(path: Path, settings: Settings) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     try:
-        temporary.write_text(json.dumps(asdict(settings), indent=2) + "\n", encoding="utf-8")
+        temporary.write_text(
+            json.dumps(asdict(settings), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def fix_mojibake(text: str) -> str:
+    """Recover UTF-8 text that was previously decoded as Windows-1252."""
+    try:
+        return text.encode("cp1252").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
 
 
 def legacy_device_index(path: Path, available: list[int]) -> int | None:
@@ -132,26 +143,30 @@ def alert_limits(settings: Settings) -> tuple[float, float, float]:
 
 
 COLOR_STOPS = ((0.1, 0), (0.4, 0), (0.62, 1), (0.82, 2), (0.97, 3))
+_RGB_STOPS = tuple(
+    (position, tuple(int(COLORS[c][i:i + 2], 16) for i in (1, 3, 5)))
+    for position, c in COLOR_STOPS
+)
 
 
 def ramp_color(intensity: float) -> str:
     """Green grows first as an early warning, then shifts through yellow and orange to red."""
-    stops = [(position, [int(COLORS[c][i:i + 2], 16) for i in (1, 3, 5)]) for position, c in COLOR_STOPS]
-    if intensity <= stops[0][0]:
-        rgb = stops[0][1]
-    elif intensity >= stops[-1][0]:
-        rgb = stops[-1][1]
+    if intensity <= _RGB_STOPS[0][0]:
+        rgb = _RGB_STOPS[0][1]
+    elif intensity >= _RGB_STOPS[-1][0]:
+        rgb = _RGB_STOPS[-1][1]
     else:
-        for (p0, c0), (p1, c1) in zip(stops, stops[1:]):
+        for (p0, c0), (p1, c1) in zip(_RGB_STOPS, _RGB_STOPS[1:]):
             if p0 <= intensity <= p1:
                 mix = (intensity - p0) / (p1 - p0)
-                rgb = [x + (y - x) * mix for x, y in zip(c0, c1)]
+                rgb = tuple(x + (y - x) * mix for x, y in zip(c0, c1))
                 break
     return "#" + "".join(f"{round(channel):02x}" for channel in rgb)
 
 class LevelTracker:
     SHOUT_CONFIRM = 0.12
     SHOUT_HOLD = 1.5
+    SHOUT_MAX_STEP = 0.05
 
     def __init__(self) -> None:
         self.level = FLOOR_DBFS
@@ -185,7 +200,7 @@ class LevelTracker:
             return self.level, 0, 0.0
         # A shout bypasses smoothing and tolerance: brief but sustained bursts trigger red at once.
         if self.fast - settings.normal_dbfs >= settings.shout_db:
-            self.shout_time += dt
+            self.shout_time += min(dt, self.SHOUT_MAX_STEP)
             if self.shout_time >= self.SHOUT_CONFIRM:
                 self.shout_until = reading.timestamp + self.SHOUT_HOLD
         else:
